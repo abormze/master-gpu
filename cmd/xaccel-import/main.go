@@ -160,85 +160,16 @@ func main() {
 		js(r["restart"], &rs)
 		s.Restart = models.Restart{Enabled: len(rs.Hours)+len(rs.Minutes)+len(rs.Weekdays) > 0, Hours: rs.Hours, Minutes: rs.Minutes, Weekdays: rs.Weekdays}
 		s.Order = num(r["export_order"])
-		tc := &s.Transcode
-		if r["hwaccel_method"] != "" {
-			tc.HWAccel = r["hwaccel_method"]
-			s.GPU = num(r["hwaccel_device"])
-		}
-		tc.VideoMap, tc.VideoSync = r["video_map"], auto(r["video_sync"])
-		var ve []xenc
-		js(r["video_encoders"], &ve)
-		for _, e := range ve {
-			c, ok := vcodec[e.Codec]
-			if !ok {
-				log.Fatalf("stream %s: video codec %q", sid, e.Codec)
-			}
-			v := models.VideoEnc{Codec: c, Size: e.Size, RC: e.RC, Bitrate: e.Bitrate, Maxrate: e.Maxrate}
-			if strings.HasPrefix(e.Codec, "lib") {
-				v.Device = "cpu"
-			}
-			tc.VideoEncoders = append(tc.VideoEncoders, v)
-		}
-		tc.Preset, tc.Profile, tc.Level = r["video_preset"], auto(r["video_profile"]), auto(r["video_level"])
-		tc.FrameRate, tc.PixFmt, tc.DAR = auto(r["frame_rate"]), auto(r["pixel_format"]), auto(r["display_aspect_ratio"])
-		tc.GOP = num(r["keyframe_interval"])
-		tc.Deinterlace = r["deinterlace"] == "yes"
-		if f := r["overlay_filename"]; f != "" {
-			logos[f] = true
-			tc.OverlayFile = filepath.Join(filesDir, f)
-			tc.OverlayX, tc.OverlayY = r["overlay_x"], r["overlay_y"]
-			tc.OverlayOpacity = flt(r["overlay_opacity"])
-		}
-		if r["drawtext_text"] != "" || r["delogo_w"] != "" || (r["cvdelogo_filenames"] != "" && r["cvdelogo_filenames"] != "[]") {
-			log.Fatalf("stream %s: drawtext/delogo not mapped", sid)
-		}
-		tc.AudioMap = r["audio_map"]
-		var ae []xenc
-		js(r["audio_encoders"], &ae)
-		for _, e := range ae {
-			c, ok := acodec[e.Codec]
-			if !ok {
-				log.Fatalf("stream %s: audio codec %q", sid, e.Codec)
-			}
-			a := models.AudioEnc{Codec: c}
-			if c != "copy" {
-				a.Bitrate = e.Bitrate
-			}
-			tc.AudioEncoders = append(tc.AudioEncoders, a)
-		}
-		if len(tc.AudioEncoders) > 0 && tc.AudioEncoders[0].Codec != "copy" {
-			tc.AudioChannels, tc.AudioRate = num(r["audio_channels"]), num(r["audio_sample_rate"])
-			if v := flt(r["audio_volume"]); v != 0 && v != 1 {
-				tc.AudioVolume = v
-			}
-		}
-		tc.SubMap = r["subtitle_map"]
-		switch r["subtitle_codec"] {
-		case "", "copy":
-			if tc.SubMap != "" {
-				tc.SubMode = "copy"
-			}
-		case "overlay", "overlay_ttml":
-			tc.SubMode = "burn"
-			tc.SubAdvance = *adv
-			if f := r["subtitle_font"]; f != "" {
-				tc.SubFont = filepath.Join(*fonts, f)
-			}
-			tc.SubFontSize = num(r["subtitle_fontsize"])
-		default:
-			log.Fatalf("stream %s: subtitle codec %q", sid, r["subtitle_codec"])
-		}
-		tc.ColorRange, tc.ColorSpace, tc.ColorPrim, tc.ColorTRC = auto(r["color_range"]), auto(r["colorspace"]), auto(r["color_primaries"]), auto(r["color_trc"])
-		tc.PIDMap, tc.ServiceName, tc.ServiceProv = r["pid_map"], r["service_name"], r["service_provider"]
+		nv, na := mapTC(r, sid, &s, filesDir, logos, *fonts, *adv)
 		for _, o := range outs[sid] {
 			x := models.Output{URL: o["url"]}
 			var vi, ai []int
 			js(o["video_encoders"], &vi)
 			js(o["audio_encoders"], &ai)
-			if len(vi) > 0 && len(ve) > 1 {
+			if len(vi) > 0 && nv > 1 {
 				x.Video = vi
 			}
-			if len(ai) > 0 && len(ae) > 1 {
+			if len(ai) > 0 && na > 1 {
 				x.Audio = ai
 			}
 			switch o["protocol"] {
@@ -265,6 +196,18 @@ func main() {
 		list = append(list, s)
 	}
 	sort.Slice(list, func(i, j int) bool { return list[i].ID < list[j].ID })
+	var profiles []models.Profile
+	for _, r := range t["stream_profile"] {
+		ps := models.Stream{GPU: -1}
+		mapTC(r, "profile "+r["id"], &ps, filesDir, logos, *fonts, *adv)
+		pr := models.Profile{ID: int64(num(r["id"])), Name: strings.TrimSpace(r["name"]), Transcode: ps.Transcode}
+		if ps.GPU >= 0 {
+			g := ps.GPU
+			pr.GPU = &g
+		}
+		profiles = append(profiles, pr)
+	}
+	sort.Slice(profiles, func(i, j int) bool { return profiles[i].ID < profiles[j].ID })
 	if *dry {
 		b, _ := json.MarshalIndent(list, "", " ")
 		os.Stdout.Write(b)
@@ -280,6 +223,11 @@ func main() {
 			log.Fatal(err)
 		}
 	}
+	for _, p := range profiles {
+		if err := st.Put(models.KProfile, p.ID, p); err != nil {
+			log.Fatal(err)
+		}
+	}
 	for _, s := range list {
 		if err := st.Put(models.KStream, s.ID, s); err != nil {
 			log.Fatal(err)
@@ -287,5 +235,80 @@ func main() {
 	}
 	sort.Slice(running, func(i, j int) bool { return num(running[i]) < num(running[j]) })
 	os.WriteFile(filepath.Join(*dir, "xaccel-running.txt"), []byte(strings.Join(running, "\n")+"\n"), 0o600)
-	fmt.Printf("imported %d streams (%d were running), %d logos\n", len(list), len(running), len(logos))
+	fmt.Printf("imported %d profiles, %d streams (%d were running), %d logos\n", len(profiles), len(list), len(running), len(logos))
+}
+
+// mapTC maps Xaccel's transcode columns (shared by stream_config and stream_profile) onto s.
+func mapTC(r row, sid string, s *models.Stream, filesDir string, logos map[string]bool, fonts string, adv int) (nv, na int) {
+	tc := &s.Transcode
+	if r["hwaccel_method"] != "" {
+		tc.HWAccel = r["hwaccel_method"]
+		s.GPU = num(r["hwaccel_device"])
+	}
+	tc.VideoMap, tc.VideoSync = r["video_map"], auto(r["video_sync"])
+	var ve []xenc
+	js(r["video_encoders"], &ve)
+	for _, e := range ve {
+		c, ok := vcodec[e.Codec]
+		if !ok {
+			log.Fatalf("stream %s: video codec %q", sid, e.Codec)
+		}
+		v := models.VideoEnc{Codec: c, Size: e.Size, RC: e.RC, Bitrate: e.Bitrate, Maxrate: e.Maxrate}
+		if strings.HasPrefix(e.Codec, "lib") {
+			v.Device = "cpu"
+		}
+		tc.VideoEncoders = append(tc.VideoEncoders, v)
+	}
+	tc.Preset, tc.Profile, tc.Level = r["video_preset"], auto(r["video_profile"]), auto(r["video_level"])
+	tc.FrameRate, tc.PixFmt, tc.DAR = auto(r["frame_rate"]), auto(r["pixel_format"]), auto(r["display_aspect_ratio"])
+	tc.GOP = num(r["keyframe_interval"])
+	tc.Deinterlace = r["deinterlace"] == "yes"
+	if f := r["overlay_filename"]; f != "" {
+		logos[f] = true
+		tc.OverlayFile = filepath.Join(filesDir, f)
+		tc.OverlayX, tc.OverlayY = r["overlay_x"], r["overlay_y"]
+		tc.OverlayOpacity = flt(r["overlay_opacity"])
+	}
+	if r["drawtext_text"] != "" || r["delogo_w"] != "" || (r["cvdelogo_filenames"] != "" && r["cvdelogo_filenames"] != "[]") {
+		log.Fatalf("stream %s: drawtext/delogo not mapped", sid)
+	}
+	tc.AudioMap = r["audio_map"]
+	var ae []xenc
+	js(r["audio_encoders"], &ae)
+	for _, e := range ae {
+		c, ok := acodec[e.Codec]
+		if !ok {
+			log.Fatalf("stream %s: audio codec %q", sid, e.Codec)
+		}
+		a := models.AudioEnc{Codec: c}
+		if c != "copy" {
+			a.Bitrate = e.Bitrate
+		}
+		tc.AudioEncoders = append(tc.AudioEncoders, a)
+	}
+	if len(tc.AudioEncoders) > 0 && tc.AudioEncoders[0].Codec != "copy" {
+		tc.AudioChannels, tc.AudioRate = num(r["audio_channels"]), num(r["audio_sample_rate"])
+		if v := flt(r["audio_volume"]); v != 0 && v != 1 {
+			tc.AudioVolume = v
+		}
+	}
+	tc.SubMap = r["subtitle_map"]
+	switch r["subtitle_codec"] {
+	case "", "copy":
+		if tc.SubMap != "" {
+			tc.SubMode = "copy"
+		}
+	case "overlay", "overlay_ttml":
+		tc.SubMode = "burn"
+		tc.SubAdvance = adv
+		if f := r["subtitle_font"]; f != "" {
+			tc.SubFont = filepath.Join(fonts, f)
+		}
+		tc.SubFontSize = num(r["subtitle_fontsize"])
+	default:
+		log.Fatalf("stream %s: subtitle codec %q", sid, r["subtitle_codec"])
+	}
+	tc.ColorRange, tc.ColorSpace, tc.ColorPrim, tc.ColorTRC = auto(r["color_range"]), auto(r["colorspace"]), auto(r["color_primaries"]), auto(r["color_trc"])
+	tc.PIDMap, tc.ServiceName, tc.ServiceProv = r["pid_map"], r["service_name"], r["service_provider"]
+	return len(ve), len(ae)
 }
