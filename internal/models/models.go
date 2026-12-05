@@ -169,6 +169,8 @@ type Transcode struct {
 	SubFile        string     `json:"sub_file"`
 	SubLang        string     `json:"sub_lang"`
 	SubFontSize    int        `json:"sub_font_size"`
+	SubFont        string     `json:"sub_font"`    // font file for burned text subtitles (Xaccel FFmpeg)
+	SubAdvance     int        `json:"sub_advance"` // seconds burned DASH subtitles are shown ahead (Xaccel FFmpeg)
 	TxtPage        string     `json:"txt_page"`
 	PIDMap         string     `json:"pid_map"`
 	ServiceName    string     `json:"service_name"`

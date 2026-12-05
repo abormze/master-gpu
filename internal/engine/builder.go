@@ -25,6 +25,37 @@ type BuildOpts struct {
 	AudioInput int      // input index that supplies audio (DRM with separate audio key)
 	CopyTS     bool     // keep source timestamps (separate DRM track inputs share one timeline)
 	VAAPI      string   // AMD/Intel render node; used for "vaapi" and for NVIDIA modes when no NVIDIA GPU is assigned
+	XAccel     bool     // FFmpeg is the Xaccel build (DASH -decryption_key/-subtitle_advance, overlay_cuda, scale_npp)
+	WorkDir    string   // per-run scratch dir (Xaccel DASH -dynamic_url)
+	SubIndex   int      // absolute input stream index of the subtitle to burn on the GPU (-1 none, 0 unknown => no burn)
+	SubW, SubH int      // size burned subtitles are scaled to (the main video size)
+}
+
+// SplitInputKey moves an Xaccel style "?decryption_key=KID:KEY" from the URL into its own value.
+func SplitInputKey(in string) (string, string) {
+	i := strings.Index(in, "decryption_key=")
+	if i <= 0 || (in[i-1] != '?' && in[i-1] != '&') {
+		return in, ""
+	}
+	key := in[i+len("decryption_key="):]
+	rest := ""
+	if j := strings.IndexByte(key, '&'); j >= 0 {
+		key, rest = key[:j], key[j+1:]
+	}
+	base := in[:i-1]
+	if rest != "" {
+		if strings.Contains(base, "?") {
+			base += "&" + rest
+		} else {
+			base += "?" + rest
+		}
+	}
+	return base, key
+}
+
+// gpuBurn: burn subtitles / logo with overlay_cuda on GPU frames (Xaccel FFmpeg), no download to system memory.
+func gpuBurn(t *models.Transcode, o BuildOpts, fullHW bool) bool {
+	return fullHW && o.XAccel && t.Text == "" && t.DelogoW == 0 && t.SubMode != "burn_file"
 }
 
 func useVAAPI(t *models.Transcode, o BuildOpts) bool {
@@ -199,7 +230,7 @@ func inputArgs(s *models.Stream, o BuildOpts, st *models.Settings) []string {
 	}
 	t := &s.Transcode
 	if !isCopy(t) && o.GPU >= 0 && t.HWAccel == "full" {
-		a = append(a, "-hwaccel", "cuda", "-hwaccel_output_format", "cuda", "-hwaccel_device", strconv.Itoa(o.GPU), "-extra_hw_frames", "4")
+		a = append(a, "-hwaccel", "cuda", "-hwaccel_output_format", "cuda", "-hwaccel_device", strconv.Itoa(o.GPU), "-extra_hw_frames", "4", "-threads:v", "1")
 	} else if !isCopy(t) && o.GPU >= 0 && t.HWAccel == "partial" {
 		a = append(a, "-hwaccel", "cuda", "-hwaccel_device", strconv.Itoa(o.GPU))
 	} else if useVAAPI(t, o) {
@@ -213,6 +244,25 @@ func inputArgs(s *models.Stream, o BuildOpts, st *models.Settings) []string {
 	}
 	if len(o.InputKeys) > 0 && o.InputKeys[0] != "" {
 		a = append(a, keyOpt, o.InputKeys[0])
+	} else if base, key := SplitInputKey(in); key != "" {
+		in = base
+		if o.XAccel && o.WorkDir != "" {
+			a = append(a, "-dynamic_url", filepath.Join(o.WorkDir, "dynamic_url"))
+		}
+		if o.XAccel || o.FFmpegVer < 7 {
+			a = append(a, "-decryption_key", key)
+		} else {
+			a = append(a, "-cenc_decryption_key", key)
+		}
+	}
+	if t.SubMode == "burn" && o.SubIndex > 0 && gpuBurn(t, o, !isCopy(t) && o.GPU >= 0 && t.HWAccel == "full") {
+		a = append(a, "-subtitle_advance", strconv.Itoa(max(t.SubAdvance, 0)))
+		if t.SubFont != "" {
+			a = append(a, "-font", t.SubFont)
+		}
+		if t.SubFontSize > 0 {
+			a = append(a, "-fontsize", strconv.Itoa(t.SubFontSize))
+		}
 	}
 	a = append(append(a, inputQueue(o.FFmpegVer)...), "-i", in)
 	for i, x := range o.Inputs2 {
@@ -319,7 +369,12 @@ func Build(s *models.Stream, st *models.Settings, o BuildOpts) ([]string, []Vari
 		if t.FrameRate != "" && !fullHW {
 			chain = append(chain, "fps="+t.FrameRate)
 		}
-		soft := t.OverlayFile != "" || t.Text != "" || t.DelogoW > 0 || t.SubMode == "burn" || t.SubMode == "burn_file"
+		gb := gpuBurn(t, o, fullHW)
+		burn := t.SubMode == "burn" && !(gb && o.SubIndex <= 0)
+		soft := t.OverlayFile != "" || t.Text != "" || t.DelogoW > 0 || burn || t.SubMode == "burn_file"
+		if gb {
+			soft = false
+		}
 		if soft && fullHW {
 			chain = append(chain, "hwdownload", "format=nv12")
 		}
@@ -361,7 +416,38 @@ func Build(s *models.Stream, st *models.Settings, o BuildOpts) ([]string, []Vari
 			g = append(g, pre+strings.Join(chain, ",")+"[vpre]")
 			pre = "[vpre]"
 		}
-		if t.OverlayFile != "" {
+		if gb && (t.OverlayFile != "" || burn) {
+			g = append(g, pre+"scale_npp=format=yuv420p[vyuv]")
+			pre = "[vyuv]"
+			if t.OverlayFile != "" {
+				lg := "movie=filename=" + escFilter(t.OverlayFile)
+				if op := t.OverlayOpacity; op > 0 && op < 1 {
+					lg += fmt.Sprintf(",format=rgba,colorchannelmixer=aa=%.2f", op)
+				}
+				if t.OverlayScale > 0 {
+					lg += fmt.Sprintf(",scale=%d:-1", t.OverlayScale)
+				}
+				g = append(g, lg+",format=pix_fmts=yuva420p,hwupload=extra_hw_frames=1[logo]")
+				g = append(g, fmt.Sprintf("%s[logo]overlay_cuda=x=%s:y=%s[vov]", pre, def(t.OverlayX, "0"), def(t.OverlayY, "0")))
+				pre = "[vov]"
+			}
+			if burn {
+				w, h := o.SubW, o.SubH
+				if w <= 0 || h <= 0 {
+					w, h = 1280, 720
+					if len(venc) > 0 && venc[0].Size != "" {
+						ws, hs := splitSize(venc[0].Size)
+						w, _ = strconv.Atoi(ws)
+						h, _ = strconv.Atoi(hs)
+					}
+				}
+				g = append(g, fmt.Sprintf("[0:%d]hwupload=extra_hw_frames=1,scale_cuda=w=%d:h=%d[sub]", o.SubIndex, w, h))
+				g = append(g, pre+"[sub]overlay_cuda[vsub]")
+				pre = "[vsub]"
+			}
+			g = append(g, pre+"scale_npp=format=nv12[vgpu]")
+			pre = "[vgpu]"
+		} else if t.OverlayFile != "" {
 			op := t.OverlayOpacity
 			if op == 0 {
 				op = 1
@@ -374,7 +460,7 @@ func Build(s *models.Stream, st *models.Settings, o BuildOpts) ([]string, []Vari
 			g = append(g, fmt.Sprintf("%s[logo]overlay=%s:%s[vov]", pre, def(t.OverlayX, "W-w-20"), def(t.OverlayY, "20")))
 			pre = "[vov]"
 		}
-		if t.SubMode == "burn" {
+		if burn && !gb {
 			sm := "0:s:0"
 			if len(smaps) > 0 {
 				sm = smaps[0]
@@ -510,6 +596,9 @@ func Build(s *models.Stream, st *models.Settings, o BuildOpts) ([]string, []Vari
 				}
 				if rc == "vbr" {
 					a = append(a, "-maxrate:v:"+vi, strconv.Itoa(mr)+"k", "-bufsize:v:"+vi, strconv.Itoa(mr*2)+"k")
+				} else if o.XAccel && vnv {
+					// Xaccel's NVENC "cbr": maxrate = bitrate, half-second VBV, encoder default rc
+					a = append(a, "-maxrate:v:"+vi, br, "-bufsize:v:"+vi, strconv.Itoa(v.Bitrate/2)+"k")
 				} else {
 					// CBR: tight 1s VBV so the output stays on the configured bitrate
 					a = append(a, "-minrate:v:"+vi, br, "-maxrate:v:"+vi, br, "-bufsize:v:"+vi, br)
@@ -517,7 +606,7 @@ func Build(s *models.Stream, st *models.Settings, o BuildOpts) ([]string, []Vari
 						a = append(a, "-nal-hrd:v:"+vi, "cbr")
 					}
 				}
-				if vnv {
+				if vnv && !(o.XAccel && rc != "vbr") {
 					a = append(a, "-rc:v:"+vi, map[bool]string{true: "vbr", false: "cbr"}[rc == "vbr"])
 				} else if va {
 					a = append(a, "-rc_mode:v:"+vi, map[bool]string{true: "VBR", false: "CBR"}[rc == "vbr"])
@@ -664,12 +753,24 @@ func Build(s *models.Stream, st *models.Settings, o BuildOpts) ([]string, []Vari
 		}
 		return mx
 	}
+	// one wildcard audio map ("0:a") may carry several tracks: outputs without an explicit audio pick get all of them
+	allA := len(amaps) == 1 && len(aenc) == 1 && extraA == 0 && wildMap(amaps[0], "a")
 	for oi, out := range s.Outputs {
 		if out.Disabled {
 			continue
 		}
 		vs := out.Video
 		as := out.Audio
+		selector := func(vs, as []int, nv, na int) string {
+			x := selector(vs, as, nv, na)
+			if allA && len(out.Audio) == 0 {
+				x = strings.Replace(x, "a:0", "a", 1)
+			}
+			if hasSubs && t.SubMode == "copy" {
+				x += ",s"
+			}
+			return x
+		}
 		master := out.Type == "hls_master" || (out.Type == "hls" && (len(vs) > 1 || len(vs) == 0 && nv_ > 1))
 		if len(vs) == 0 {
 			vs = []int{0}
@@ -729,6 +830,9 @@ func Build(s *models.Stream, st *models.Settings, o BuildOpts) ([]string, []Vari
 						sel += fmt.Sprintf(",a:%d", x)
 					}
 				}
+				if allA && len(out.Audio) == 0 {
+					sel = strings.Replace(sel, "a:0", "a", 1)
+				}
 				flags := "delete_segments+omit_endlist+temp_file+independent_segments"
 				seg := "%d.ts"
 				fmp4 := ""
@@ -738,10 +842,13 @@ func Build(s *models.Stream, st *models.Settings, o BuildOpts) ([]string, []Vari
 					fmp4 = dx([]int{v})
 				}
 				opt := fmt.Sprintf("select=\\'%s\\':f=hls:hls_time=%d:hls_list_size=%d:hls_flags=%s:hls_delete_threshold=2:hls_allow_cache=0%s:hls_segment_filename=%s", sel, hlsTime, hlsList, flags, fmp4, escTee(filepath.Join(dir, seg)))
-				if o.FFmpegVer >= 5 && hasSubs {
-					// subtitles go as separate webvtt rendition handled by the manager
+				if hasSubs && t.SubMode == "copy" && seg == "%d.ts" {
+					// hls muxer only takes WebVTT subtitles; keep copied subs in the TS segments like Xaccel's ssegment
+					opt = fmt.Sprintf("select=\\'%s,s\\':f=ssegment:segment_format=mpegts:segment_list_flags=live:segment_time=%d:segment_list_size=%d:segment_wrap=%d:segment_list=%s", sel, hlsTime, hlsList, hlsList+6, escTee(filepath.Join(dir, "index.m3u8")))
+					slaves = append(slaves, "["+opt+"]"+escTee(filepath.Join(dir, seg)))
+				} else {
+					slaves = append(slaves, "["+opt+"]"+escTee(filepath.Join(dir, "index.m3u8")))
 				}
-				slaves = append(slaves, "["+opt+"]"+escTee(filepath.Join(dir, "index.m3u8")))
 				ve := venc[v]
 				variants = append(variants, Variant{Dir: filepath.Base(dir), Name: def(ve.Name, ve.Size), Size: ve.Size, Bitrate: ve.Bitrate, Master: master, Output: name})
 			}
@@ -759,7 +866,7 @@ func Build(s *models.Stream, st *models.Settings, o BuildOpts) ([]string, []Vari
 			if u == "" {
 				u = "rtmp://" + def(o.Gateway, "127.0.0.1") + ":1935/live/" + gwPath
 			}
-			sel := selector(vs[:1], as[:min(1, len(as))], nv_, na)
+			sel := selectorTee(vs[:1], as[:min(1, len(as))], nv_, na)
 			slaves = append(slaves, fmt.Sprintf("[select=\\'%s\\':f=flv:onfail=ignore]%s", sel, escTee(u)))
 		case "rtsp":
 			u := out.URL
@@ -934,6 +1041,14 @@ func OutputDir(s *models.Stream, oi int) string {
 		return n
 	}
 	return "o" + strconv.Itoa(oi)
+}
+
+var selectorTee = selector
+
+// wildMap: map selects every stream of the kind ("0:a", "0:a?", "a").
+func wildMap(m, kind string) bool {
+	m = strings.TrimSuffix(strings.TrimPrefix(m, "0:"), "?")
+	return m == kind
 }
 
 func selector(vs, as []int, nv, na int) string {

@@ -323,7 +323,7 @@ func (m *Manager) Stop(id int64) {
 	cancel()
 	select {
 	case <-done:
-	case <-time.After(8 * time.Second):
+	case <-time.After(12 * time.Second):
 	}
 }
 
@@ -496,6 +496,13 @@ func (m *Manager) loop(ctx context.Context, id int64, p *proc) {
 			opts.CENC, opts.AudioInput, opts.Proxy, opts.CopyTS = o2.CENC, o2.AudioInput, o2.Proxy, o2.CopyTS
 		} else if m.Relay != nil {
 			opts.Proxy = m.Relay(&s)
+		}
+		opts.XAccel, opts.WorkDir, opts.SubIndex = isXAccel(st.FFmpegPath), root, -1
+		if t := &s.Transcode; t.SubMode == "burn" && opts.XAccel && g >= 0 && t.HWAccel == "full" && !isCopy(t) {
+			opts.SubIndex, opts.SubW, opts.SubH = probeBurn(runCtx, &s, &st, opts)
+			if opts.SubIndex < 0 {
+				m.st.Log("stream", id, "info", "subtitle burn: no matching subtitle in the source")
+			}
 		}
 		src := opts.Input
 		var spl *splicer
@@ -866,11 +873,15 @@ func (m *Manager) run(ctx context.Context, id int64, s *models.Stream, st *model
 	timeout := time.Duration(max(st.StreamTimeout, 10)) * time.Second
 	tk := time.NewTicker(2 * time.Second)
 	defer tk.Stop()
+	// Exactly one SIGTERM: ffmpeg finishes the current read, closes its outputs and SRT
+	// sends SHUTDOWN, so the receiver drops the session at once instead of hanging until
+	// its idle timeout. A second signal would make the tee fifo retry its interrupted
+	// outputs forever, ending in SIGKILL (no SHUTDOWN), so SIGKILL is the only fallback.
 	kill := func() {
 		syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)
 		select {
 		case <-exited:
-		case <-time.After(4 * time.Second):
+		case <-time.After(8 * time.Second):
 			syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 			<-exited
 		}
@@ -986,7 +997,7 @@ func isNoise(l string) bool {
 	return false
 }
 
-var credRe = regexp.MustCompile(`(?i)(://[^:/@\s]+:)[^@\s]+@|((?:pass(?:word|phrase)?|token|key)=)[^&\s]+`)
+var credRe = regexp.MustCompile(`(?i)(://[^:/@\s]+:)[^@\s]+@|((?:pass(?:word|phrase)?|token|key|decryption_key)=)[^&\s]+`)
 
 func redact(s string) string {
 	return credRe.ReplaceAllString(s, "$1***@$2***")
@@ -1034,6 +1045,15 @@ func MergeProfile(p, s models.Transcode) models.Transcode {
 	r.AudioNormalize, r.AudioDelay = p.AudioNormalize, p.AudioDelay
 	r.LowLatency = p.LowLatency || s.LowLatency
 	r.SubMode = p.SubMode
+	if p.SubFont != "" {
+		r.SubFont = p.SubFont
+	}
+	if p.SubFontSize > 0 {
+		r.SubFontSize = p.SubFontSize
+	}
+	if p.SubAdvance > 0 {
+		r.SubAdvance = p.SubAdvance
+	}
 	if p.SubFile != "" {
 		r.SubFile = p.SubFile
 	}
@@ -1220,4 +1240,110 @@ func (m *Manager) StopIdle(idle time.Duration) {
 			go m.Stop(s.ID)
 		}
 	}
+}
+
+var xaccelBins sync.Map // ffmpeg path -> bool
+
+// isXAccel reports whether bin is the Xaccel FFmpeg build (DASH subtitle_advance + CUDA overlay/NPP filters).
+func isXAccel(bin string) bool {
+	if v, ok := xaccelBins.Load(bin); ok {
+		return v.(bool)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	d, _ := exec.CommandContext(ctx, bin, "-hide_banner", "-h", "demuxer=dash").CombinedOutput()
+	f, _ := exec.CommandContext(ctx, bin, "-hide_banner", "-filters").CombinedOutput()
+	ok := strings.Contains(string(d), "subtitle_advance") && strings.Contains(string(f), "overlay_cuda") && strings.Contains(string(f), "scale_npp")
+	if ctx.Err() == nil {
+		xaccelBins.Store(bin, ok)
+	}
+	return ok
+}
+
+type probedStream struct {
+	idx        int
+	kind, lang string
+	w, h       int
+}
+
+var probeRes = regexp.MustCompile(`\b(\d{2,5})x(\d{2,5})\b`)
+
+// probeBurn opens the source once (like Xaccel does) to find the absolute index of the
+// subtitle to burn and the size of the mapped video. -1 when the source has no such subtitle.
+func probeBurn(ctx context.Context, s *models.Stream, st *models.Settings, o BuildOpts) (int, int, int) {
+	ps := *s
+	ps.Transcode = models.Transcode{}
+	po := o
+	po.GPU = -1
+	args := inputArgs(&ps, po, st)
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	out, _ := exec.CommandContext(ctx, st.FFmpegPath, args...).CombinedOutput()
+	var list []probedStream
+	for _, l := range strings.Split(string(out), "\n") {
+		if strings.HasPrefix(strings.TrimSpace(l), "Output #") {
+			break
+		}
+		l = strings.TrimPrefix(strings.TrimSpace(l), "[info] ")
+		mm := dumpStream.FindStringSubmatch(l)
+		if mm == nil || !strings.HasPrefix(mm[1], "0:") {
+			continue
+		}
+		n, _ := strconv.Atoi(mm[1][2:])
+		x := probedStream{idx: n, kind: strings.ToLower(mm[4]), lang: strings.Trim(mm[3], "()")}
+		if r := probeRes.FindStringSubmatch(mm[5]); r != nil && x.kind == "video" {
+			x.w, _ = strconv.Atoi(r[1])
+			x.h, _ = strconv.Atoi(r[2])
+		}
+		list = append(list, x)
+	}
+	return pickBurn(list, s.Transcode.SubMap, s.Transcode.VideoMap)
+}
+
+// pickBurn resolves subtitle/video maps ("0:s:0?", "s:m:language:heb", "0:4", "0:v:1") on a probed stream list.
+func pickBurn(list []probedStream, subMap, videoMap string) (int, int, int) {
+	find := func(spec, kind string) *probedStream {
+		spec = strings.TrimSuffix(strings.TrimPrefix(strings.TrimSpace(strings.Split(spec, ",")[0]), "0:"), "?")
+		k := kind[:1]
+		if spec == "" || spec == k {
+			spec = k + ":0"
+		}
+		if n, err := strconv.Atoi(spec); err == nil {
+			for i := range list {
+				if list[i].idx == n {
+					return &list[i]
+				}
+			}
+			return nil
+		}
+		if !strings.HasPrefix(spec, k+":") {
+			return nil
+		}
+		rest := spec[2:]
+		lang := ""
+		if strings.HasPrefix(rest, "m:language:") {
+			lang, rest = strings.TrimPrefix(rest, "m:language:"), "0"
+		}
+		want, _ := strconv.Atoi(rest)
+		c := 0
+		for i := range list {
+			if list[i].kind != kind || (lang != "" && list[i].lang != lang) {
+				continue
+			}
+			if c == want {
+				return &list[i]
+			}
+			c++
+		}
+		return nil
+	}
+	sub := find(subMap, "subtitle")
+	if sub == nil {
+		return -1, 0, 0
+	}
+	w, h := 0, 0
+	if v := find(videoMap, "video"); v != nil {
+		w, h = v.w, v.h
+	}
+	return sub.idx, w, h
 }

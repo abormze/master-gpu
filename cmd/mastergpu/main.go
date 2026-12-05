@@ -157,10 +157,10 @@ func main() {
 	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
 	<-sig
 	close(stop)
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	mgr.StopAll()
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	hs.Shutdown(ctx)
-	mgr.StopAll()
 	st.Close()
 }
 

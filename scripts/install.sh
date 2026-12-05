@@ -44,7 +44,7 @@ Restart=always
 RestartSec=2
 LimitNOFILE=1048576
 KillMode=process
-TimeoutStopSec=15
+TimeoutStopSec=20
 
 [Install]
 WantedBy=multi-user.target
