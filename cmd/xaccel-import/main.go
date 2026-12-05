@@ -52,6 +52,9 @@ func load(paths ...string) map[string][]row {
 				hdr = c
 				continue
 			}
+			if len(c) < len(hdr) {
+				continue // stray client output (e.g. mysql warnings), not a row
+			}
 			r := row{}
 			for i, h := range hdr {
 				if i < len(c) && c[i] != "NULL" {
