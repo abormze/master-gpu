@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -154,6 +155,7 @@ type Manager struct {
 	Hooks   Hooks
 	ffVer   int
 	drmVer  map[string]int
+	burnAt  map[int64][3]int // last probed subtitle burn index/size per stream (fallback when a probe fails)
 	Gateway string
 	PrepDRM func(ctx context.Context, s *models.Stream, input, root string) (*BuildOpts, error)
 	Relay   func(s *models.Stream) string // returns local http proxy url when stream needs proxy/bind/dns
@@ -333,6 +335,18 @@ func (m *Manager) Restart(id int64) error {
 }
 
 // SwitchInput forces a specific source index and restarts.
+// RestartBurn restarts running streams that burn source subtitles, so they pick up a
+// TTML-capable FFmpeg registered after they started.
+func (m *Manager) RestartBurn() {
+	for _, st := range m.All() {
+		var s models.Stream
+		if !m.Running(st.ID) || m.st.Get(models.KStream, st.ID, &s) != nil || s.Transcode.SubMode != "burn" || isCopy(&s.Transcode) {
+			continue
+		}
+		m.Restart(st.ID)
+	}
+}
+
 func (m *Manager) SwitchInput(id int64, idx int) error {
 	p := m.get(id)
 	p.mu.Lock()
@@ -471,6 +485,10 @@ func (m *Manager) loop(ctx context.Context, id int64, p *proc) {
 		if s.DRM.Enabled {
 			st.FFmpegPath, ffVer = m.drmFFmpeg(st)
 		}
+		if b := TTMLFFmpeg(); b != "" && s.Transcode.SubMode == "burn" && !isCopy(&s.Transcode) &&
+			!isXAccel(st.FFmpegPath) && !hasTTMLBurn(st.FFmpegPath) && hasTTMLBurn(b) {
+			st.FFmpegPath, ffVer = b, FFmpegMajor(b)
+		}
 		opts := BuildOpts{GPU: g, HLSRoot: root, HTTPPipe: true, FFmpegVer: ffVer, Gateway: m.Gateway}
 		if g < 0 {
 			opts.VAAPI = gpu.VAAPIDevice()
@@ -498,8 +516,33 @@ func (m *Manager) loop(ctx context.Context, id int64, p *proc) {
 			opts.Proxy = m.Relay(&s)
 		}
 		opts.XAccel, opts.WorkDir, opts.SubIndex = isXAccel(st.FFmpegPath), root, -1
-		if t := &s.Transcode; t.SubMode == "burn" && opts.XAccel && g >= 0 && t.HWAccel == "full" && !isCopy(t) {
+		if !opts.XAccel && !s.DRM.Enabled && isManifest(opts.Input) {
+			ua := s.UserAgent
+			if ua == "" {
+				ua = st.UserAgent
+			}
+			orig := opts.Input
+			opts.Input = resolveEdge(runCtx, opts.Input, ua)
+			if opts.Input != orig {
+				opts.EdgeOrigin, _ = SplitInputKey(orig)
+			}
+		}
+		opts.TTMLBurn = !opts.XAccel && hasTTMLBurn(st.FFmpegPath)
+		if t := &s.Transcode; t.SubMode == "burn" && (opts.XAccel || opts.TTMLBurn) && g >= 0 && t.HWAccel == "full" && !isCopy(t) {
 			opts.SubIndex, opts.SubW, opts.SubH = probeBurn(runCtx, &s, &st, opts)
+			if opts.SubIndex < 0 && runCtx.Err() == nil {
+				opts.SubIndex, opts.SubW, opts.SubH = probeBurn(runCtx, &s, &st, opts)
+			}
+			m.mu.Lock()
+			if opts.SubIndex > 0 {
+				if m.burnAt == nil {
+					m.burnAt = map[int64][3]int{}
+				}
+				m.burnAt[id] = [3]int{opts.SubIndex, opts.SubW, opts.SubH}
+			} else if c, ok := m.burnAt[id]; ok {
+				opts.SubIndex, opts.SubW, opts.SubH = c[0], c[1], c[2]
+			}
+			m.mu.Unlock()
 			if opts.SubIndex < 0 {
 				m.st.Log("stream", id, "info", "subtitle burn: no matching subtitle in the source")
 			}
@@ -718,6 +761,7 @@ func (m *Manager) run(ctx context.Context, id int64, s *models.Stream, st *model
 	var tail []string
 	var tmu sync.Mutex
 	go func() {
+		defer close(errLines)
 		sc := bufio.NewScanner(stderr)
 		sc.Buffer(make([]byte, 64*1024), 1024*1024)
 		for sc.Scan() {
@@ -769,8 +813,11 @@ func (m *Manager) run(ctx context.Context, id int64, s *models.Stream, st *model
 	go func() {
 		sc := bufio.NewScanner(stdout)
 		running := false
-		var wrote int64
-		var wroteAt time.Time
+		type bsample struct {
+			t     time.Time
+			b, ot int64
+		}
+		var bwin []bsample // bytes per second of output media over ~20s: live inputs arrive in fragment bursts, so a wall-clock rate swings between 0 and peaks
 		// ffmpeg's speed/fps are averages since start; show the last ~30s instead
 		type sample struct {
 			t      time.Time
@@ -821,11 +868,34 @@ func (m *Manager) run(ctx context.Context, id int64, s *models.Stream, st *model
 				}
 				if ot >= 0 {
 					now := time.Now()
+					if len(win) > 0 && ot < win[len(win)-1].ot {
+						win = win[:0]
+					}
 					win = append(win, sample{now, ot, p.st.Frames})
-					for len(win) > 2 && now.Sub(win[0].t) > 30*time.Second {
+					for len(win) > 2 && now.Sub(win[0].t) > 5*time.Minute {
 						win = win[1:]
 					}
 					if a, b := win[0], win[len(win)-1]; len(win) >= 2 {
+						// live inputs arrive in fragment bursts: measure between the points where output
+						// was furthest ahead (a burst end) in each half of the window, not raw endpoints
+						if b.t.Sub(a.t) >= 20*time.Second {
+							t0, ot0 := a.t, a.ot
+							lag := func(x sample) float64 { return x.t.Sub(t0).Seconds() - float64(x.ot-ot0)/1e6 }
+							mid := t0.Add(b.t.Sub(t0) / 2)
+							i1, i2 := -1, -1
+							for i, x := range win {
+								if x.t.Before(mid) {
+									if i1 < 0 || lag(x) < lag(win[i1]) {
+										i1 = i
+									}
+								} else if i2 < 0 || lag(x) < lag(win[i2]) {
+									i2 = i
+								}
+							}
+							if i1 >= 0 && i2 >= 0 && win[i2].t.Sub(win[i1].t) >= 10*time.Second {
+								a, b = win[i1], win[i2]
+							}
+						}
 						if dt := b.t.Sub(a.t).Seconds(); dt > 0 {
 							p.st.Speed = math.Round(float64(b.ot-a.ot)/1e6/dt*1000) / 1000
 							p.st.FPS = math.Round(float64(b.fr-a.fr)/dt*100) / 100
@@ -850,12 +920,23 @@ func (m *Manager) run(ctx context.Context, id int64, s *models.Stream, st *model
 					w = int64(sysmon.ProcWritten(cmd.Process.Pid))
 				}
 				if w > 0 {
-					if !wroteAt.IsZero() && w >= wrote {
-						if dt := time.Since(wroteAt).Seconds(); dt > 0 {
-							p.st.Bitrate = float64(w-wrote) * 8 / 1000 / dt
+					now := time.Now()
+					if len(bwin) > 0 && w < bwin[len(bwin)-1].b {
+						bwin = bwin[:0]
+					}
+					bwin = append(bwin, bsample{now, w, ot})
+					for len(bwin) > 2 && now.Sub(bwin[1].t) >= 20*time.Second {
+						bwin = bwin[1:]
+					}
+					if a, b := bwin[0], bwin[len(bwin)-1]; len(bwin) >= 2 {
+						dt := b.t.Sub(a.t).Seconds()
+						if a.ot >= 0 && b.ot-a.ot >= 2e6 {
+							dt = float64(b.ot-a.ot) / 1e6
+						}
+						if dt >= 2 {
+							p.st.Bitrate = math.Round(float64(b.b-a.b)*8/1000/dt*10) / 10
 						}
 					}
-					wrote, wroteAt = w, time.Now()
 				}
 				if !running {
 					running = true
@@ -868,9 +949,16 @@ func (m *Manager) run(ctx context.Context, id int64, s *models.Stream, st *model
 		}
 	}()
 	exited := make(chan error, 1)
-	go func() { exited <- cmd.Wait(); close(errLines) }()
+	go func() { exited <- cmd.Wait() }()
 
 	timeout := time.Duration(max(st.StreamTimeout, 10)) * time.Second
+	live := false // DASH demuxer rides out short edge/DNS outages by skipping fragments; keep the process (and its SRT sessions)
+	for _, a := range args {
+		if strings.Contains(strings.ToLower(a), ".mpd") {
+			live = true
+			break
+		}
+	}
 	tk := time.NewTicker(2 * time.Second)
 	defer tk.Stop()
 	// Exactly one SIGTERM: ffmpeg finishes the current read, closes its outputs and SRT
@@ -915,6 +1003,8 @@ func (m *Manager) run(ctx context.Context, id int64, s *models.Stream, st *model
 			lim := timeout
 			if p.st.Frames == 0 && !isCopy(&s.Transcode) {
 				lim = max(timeout, 60*time.Second)
+			} else if live {
+				lim = max(timeout, 45*time.Second)
 			}
 			stalled := time.Since(p.last) > lim
 			rss, ticks := sysmon.ProcStat(cmd.Process.Pid)
@@ -1245,6 +1335,30 @@ func (m *Manager) StopIdle(idle time.Duration) {
 var xaccelBins sync.Map // ffmpeg path -> bool
 
 // isXAccel reports whether bin is the Xaccel FFmpeg build (DASH subtitle_advance + CUDA overlay/NPP filters).
+var ttmlFF atomic.Value // string: FFmpeg used for source subtitle burn when the panel FFmpeg can't render TTML
+
+// SetTTMLFFmpeg registers the bundled FFmpeg that renders TTML/DVB subtitles.
+func SetTTMLFFmpeg(bin string) { ttmlFF.Store(bin) }
+
+// TTMLFFmpeg returns the bundled TTML-capable FFmpeg, or "".
+func TTMLFFmpeg() string { v, _ := ttmlFF.Load().(string); return v }
+
+var ttmlBins sync.Map
+
+func hasTTMLBurn(bin string) bool {
+	if v, ok := ttmlBins.Load(bin); ok {
+		return v.(bool)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	d, _ := exec.CommandContext(ctx, bin, "-hide_banner", "-h", "decoder=ttml").CombinedOutput()
+	ok := strings.Contains(string(d), "subtitle_advance")
+	if ctx.Err() == nil {
+		ttmlBins.Store(bin, ok)
+	}
+	return ok
+}
+
 func isXAccel(bin string) bool {
 	if v, ok := xaccelBins.Load(bin); ok {
 		return v.(bool)

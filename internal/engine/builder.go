@@ -25,10 +25,12 @@ type BuildOpts struct {
 	AudioInput int      // input index that supplies audio (DRM with separate audio key)
 	CopyTS     bool     // keep source timestamps (separate DRM track inputs share one timeline)
 	VAAPI      string   // AMD/Intel render node; used for "vaapi" and for NVIDIA modes when no NVIDIA GPU is assigned
+	TTMLBurn   bool     // FFmpeg renders TTML/DVB subtitles to bitmaps (Master GPU build): GPU burn via sub2video
 	XAccel     bool     // FFmpeg is the Xaccel build (DASH -decryption_key/-subtitle_advance, overlay_cuda, scale_npp)
 	WorkDir    string   // per-run scratch dir (Xaccel DASH -dynamic_url)
 	SubIndex   int      // absolute input stream index of the subtitle to burn on the GPU (-1 none, 0 unknown => no burn)
 	SubW, SubH int      // size burned subtitles are scaled to (the main video size)
+	EdgeOrigin string   // redirecting DASH manifest the input was pinned from (Master GPU build re-picks an edge on failures)
 }
 
 // SplitInputKey moves an Xaccel style "?decryption_key=KID:KEY" from the URL into its own value.
@@ -54,8 +56,25 @@ func SplitInputKey(in string) (string, string) {
 }
 
 // gpuBurn: burn subtitles / logo with overlay_cuda on GPU frames (Xaccel FFmpeg), no download to system memory.
+// cencKeys turns "kid:key[,kid:key]" into the dash demuxer's "kid=key[,kid=key]".
+func cencKeys(k string) string {
+	var out []string
+	for _, p := range strings.Split(k, ",") {
+		kid, key, _ := strings.Cut(strings.TrimSpace(p), ":")
+		out = append(out, strings.ReplaceAll(kid, "-", "")+"="+key)
+	}
+	return strings.Join(out, ",")
+}
+
+func gpuScale(o BuildOpts) string {
+	if o.XAccel {
+		return "scale_npp"
+	}
+	return "scale_cuda"
+}
+
 func gpuBurn(t *models.Transcode, o BuildOpts, fullHW bool) bool {
-	return fullHW && o.XAccel && t.Text == "" && t.DelogoW == 0 && t.SubMode != "burn_file"
+	return fullHW && (o.XAccel || o.TTMLBurn) && t.Text == "" && t.DelogoW == 0 && t.SubMode != "burn_file"
 }
 
 func useVAAPI(t *models.Transcode, o BuildOpts) bool {
@@ -251,6 +270,10 @@ func inputArgs(s *models.Stream, o BuildOpts, st *models.Settings) []string {
 		}
 		if o.XAccel || o.FFmpegVer < 7 {
 			a = append(a, "-decryption_key", key)
+		} else if strings.Count(key, ":") == 1 && !strings.Contains(key, ",") {
+			a = append(a, "-cenc_decryption_key", key[strings.Index(key, ":")+1:])
+		} else if strings.Contains(key, ":") {
+			a = append(a, "-cenc_decryption_keys", cencKeys(key))
 		} else {
 			a = append(a, "-cenc_decryption_key", key)
 		}
@@ -263,6 +286,9 @@ func inputArgs(s *models.Stream, o BuildOpts, st *models.Settings) []string {
 		if t.SubFontSize > 0 {
 			a = append(a, "-fontsize", strconv.Itoa(t.SubFontSize))
 		}
+	}
+	if o.EdgeOrigin != "" && o.TTMLBurn {
+		a = append(a, "-edge_origin", o.EdgeOrigin)
 	}
 	a = append(append(a, inputQueue(o.FFmpegVer)...), "-i", in)
 	for i, x := range o.Inputs2 {
@@ -412,12 +438,21 @@ func Build(s *models.Stream, st *models.Settings, o BuildOpts) ([]string, []Vari
 		}
 		pre := src
 		var g []string
+		preScaled := false
 		if len(chain) > 0 {
 			g = append(g, pre+strings.Join(chain, ",")+"[vpre]")
 			pre = "[vpre]"
 		}
 		if gb && (t.OverlayFile != "" || burn) {
-			g = append(g, pre+"scale_npp=format=yuv420p[vyuv]")
+			// FFmpeg 7 filters reject CUDA frames coming out of overlay_cuda, so without
+			// Xaccel the single output size is applied before the overlays.
+			first := gpuScale(o) + "=format=yuv420p"
+			if !o.XAccel && len(venc) == 1 && venc[0].Size != "" && venc[0].Codec != "copy" {
+				pw, ph := splitSize(venc[0].Size)
+				first = fmt.Sprintf("scale_cuda=%s:%s:format=yuv420p", pw, ph)
+				preScaled = true
+			}
+			g = append(g, pre+first+"[vyuv]")
 			pre = "[vyuv]"
 			if t.OverlayFile != "" {
 				lg := "movie=filename=" + escFilter(t.OverlayFile)
@@ -433,7 +468,7 @@ func Build(s *models.Stream, st *models.Settings, o BuildOpts) ([]string, []Vari
 			}
 			if burn {
 				w, h := o.SubW, o.SubH
-				if w <= 0 || h <= 0 {
+				if w <= 0 || h <= 0 || preScaled {
 					w, h = 1280, 720
 					if len(venc) > 0 && venc[0].Size != "" {
 						ws, hs := splitSize(venc[0].Size)
@@ -441,12 +476,18 @@ func Build(s *models.Stream, st *models.Settings, o BuildOpts) ([]string, []Vari
 						h, _ = strconv.Atoi(hs)
 					}
 				}
-				g = append(g, fmt.Sprintf("[0:%d]hwupload=extra_hw_frames=1,scale_cuda=w=%d:h=%d[sub]", o.SubIndex, w, h))
+				if o.XAccel {
+					g = append(g, fmt.Sprintf("[0:%d]hwupload=extra_hw_frames=1,scale_cuda=w=%d:h=%d[sub]", o.SubIndex, w, h))
+				} else {
+					g = append(g, fmt.Sprintf("[0:%d]scale=%d:%d,format=yuva420p,hwupload=extra_hw_frames=1[sub]", o.SubIndex, w, h))
+				}
 				g = append(g, pre+"[sub]overlay_cuda[vsub]")
 				pre = "[vsub]"
 			}
-			g = append(g, pre+"scale_npp=format=nv12[vgpu]")
-			pre = "[vgpu]"
+			if o.XAccel {
+				g = append(g, pre+"scale_npp=format=nv12[vgpu]")
+				pre = "[vgpu]"
+			}
 		} else if t.OverlayFile != "" {
 			op := t.OverlayOpacity
 			if op == 0 {
@@ -497,7 +538,7 @@ func Build(s *models.Stream, st *models.Settings, o BuildOpts) ([]string, []Vari
 			if v.FPS != "" && v.Codec != "copy" {
 				f = append(f, "fps="+v.FPS)
 			}
-			if v.Size != "" && v.Codec != "copy" {
+			if v.Size != "" && v.Codec != "copy" && !preScaled {
 				w, h := splitSize(v.Size)
 				switch {
 				case fullHW && !(cpuE && uploadBack):
@@ -930,7 +971,7 @@ func Build(s *models.Stream, st *models.Settings, o BuildOpts) ([]string, []Vari
 	}
 	if fullHW && o.FFmpegVer >= 5 {
 		// keeps CUDA frames on the GPU when the decoder reinitialises (file loop, source switch)
-		a = append(a, "-autoscale", "0")
+		a = append(a, "-noautoscale")
 	}
 	a = append(a, "-flags", "+global_header", "-f", "tee", "-use_fifo", "1", "-fifo_options", "queue_size=4096:drop_pkts_on_overflow=1:attempt_recovery=1:recover_any_error=1:recovery_wait_time=1:restart_with_keyframe=1", strings.Join(slaves, "|"))
 	return a, variants, nil

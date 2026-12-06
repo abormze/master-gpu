@@ -95,6 +95,19 @@ func main() {
 	go sm.Run(2*time.Second, stop)
 	go gm.Run(2*time.Second, stop)
 	mgr := engine.NewManager(st, gm)
+	if fileExists(ttmlBundlePath()) {
+		engine.SetTTMLFFmpeg(ttmlBundlePath())
+	} else {
+		go func() {
+			if err := ensureTTMLBundle(); err != nil {
+				log.Printf("ttml ffmpeg bundle: %v", err)
+				return
+			}
+			engine.SetTTMLFFmpeg(ttmlBundlePath())
+			log.Printf("ttml ffmpeg: %s", ttmlBundlePath())
+			mgr.RestartBurn()
+		}()
+	}
 	if gw := findGateway(*dir, bin); gw != "" {
 		mgr.Gateway = "127.0.0.1"
 		go runGateway(gw, *dir, stop)

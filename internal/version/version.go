@@ -2,7 +2,7 @@ package version
 
 const (
 	Name    = "Master GPU"
-	Version = "1.0.14"
+	Version = "1.0.15"
 )
 
 // Build is injected at link time (-X gpupanel/internal/version.Build=...).
