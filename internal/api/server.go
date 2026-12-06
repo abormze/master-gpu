@@ -1003,6 +1003,7 @@ func (s *Server) Alert(msg string) error {
 type statOut struct {
 	URL         string `json:"url"`
 	Connections int    `json:"connections"`
+	OK          *bool  `json:"ok,omitempty"`
 }
 
 type statConn struct {
@@ -1043,20 +1044,27 @@ func (s *Server) streamStats(w http.ResponseWriter, r *http.Request, _ *models.A
 		}
 		switch o.Type {
 		case "http":
-			outs = append(outs, statOut{fmt.Sprintf("%s/stream/%d/%d.ts%s", base, id, i+1, q), d.Outputs[i+1]})
+			outs = append(outs, statOut{fmt.Sprintf("%s/stream/%d/%d.ts%s", base, id, i+1, q), d.Outputs[i+1], nil})
 		case "hls", "hls_master":
 			if !hls {
-				outs = append(outs, statOut{fmt.Sprintf("%s/stream/%d/index.m3u8%s", base, id, q), d.Outputs[-1]})
+				outs = append(outs, statOut{fmt.Sprintf("%s/stream/%d/index.m3u8%s", base, id, q), d.Outputs[-1], nil})
 			}
 			hls = true
 		default:
 			if o.URL != "" {
-				outs = append(outs, statOut{URL: o.URL})
+				ok := st.State == engine.Running && !s.Mgr.OutputFailed(id, o.URL)
+				outs = append(outs, statOut{URL: o.URL, OK: &ok})
 			}
 		}
 	}
 	if n := d.Outputs[0]; n > 0 || len(outs) == 0 {
-		outs = append(outs, statOut{fmt.Sprintf("%s/ts/%d%s", base, id, q), n})
+		outs = append(outs, statOut{fmt.Sprintf("%s/ts/%d%s", base, id, q), n, nil})
+	}
+	run := st.State == engine.Running
+	for i := range outs {
+		if outs[i].OK == nil {
+			outs[i].OK = &run
+		}
 	}
 	res["outputs"] = outs
 	conns := []statConn{}

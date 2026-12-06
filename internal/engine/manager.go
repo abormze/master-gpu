@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -63,6 +64,7 @@ type Status struct {
 	Silent    bool      `json:"silent"`
 	Quality   float64   `json:"quality"`
 	InputBuf  int64     `json:"input_buf"` // ms held by the input pacer
+	IPs       []string  `json:"ips,omitempty"`
 }
 
 type proc struct {
@@ -74,7 +76,8 @@ type proc struct {
 	want     bool
 	hub      *Hub
 	ohubs    map[int]*Hub
-	last     time.Time // last progress
+	outFail  map[string]time.Time // output URL -> last open/connect failure
+	last     time.Time            // last progress
 	lowSince time.Time
 	ticks    uint64
 	tickT    time.Time
@@ -254,10 +257,45 @@ func (m *Manager) Status(id int64) Status {
 		s.Uptime = time.Now().Unix() - s.Since
 	}
 	s.Viewers = p.hub.Count() + viewerCount(id)
+	cs := append(p.hub.Conns(), hlsViewers(id)...)
 	for _, h := range p.ohubs {
 		s.Viewers += h.Count()
+		cs = append(cs, h.Conns()...)
 	}
+	seen := map[string]bool{}
+	for _, c := range cs {
+		ip := c.Addr
+		if h, _, err := net.SplitHostPort(ip); err == nil {
+			ip = h
+		}
+		if ip != "" && !seen[ip] {
+			seen[ip] = true
+			s.IPs = append(s.IPs, ip)
+		}
+	}
+	sort.Strings(s.IPs)
 	return s
+}
+
+var outFailRe = regexp.MustCompile(`(?:Error opening|Connection to) ((?:srt|rtmps?|rtsp|udp|rtp)://\S+?)(?: failed|: )`)
+
+func outKey(u string) string {
+	u = strings.ReplaceAll(strings.ToLower(u), `\`, "")
+	u, _, _ = strings.Cut(u, "?")
+	return strings.TrimRight(u, "/")
+}
+
+// OutputFailed reports whether a network output failed to open/connect recently.
+func (m *Manager) OutputFailed(id int64, url string) bool {
+	p := m.get(id)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	t, ok := p.outFail[outKey(url)]
+	win := 15 * time.Second
+	if strings.HasPrefix(outKey(url), "rtmp") || strings.HasPrefix(outKey(url), "rtsp") {
+		win = 150 * time.Second // TCP connect timeouts are slow to repeat
+	}
+	return ok && time.Since(t) < win
 }
 
 func (m *Manager) All() []Status {
@@ -774,6 +812,14 @@ func (m *Manager) run(ctx context.Context, id int64, s *models.Stream, st *model
 			}
 			for _, t := range []string{"[warning] ", "[error] ", "[fatal] ", "[panic] "} {
 				l = strings.Replace(l, t, "", 1)
+			}
+			if f := outFailRe.FindStringSubmatch(l); f != nil {
+				p.mu.Lock()
+				if p.outFail == nil {
+					p.outFail = map[string]time.Time{}
+				}
+				p.outFail[outKey(f[1])] = time.Now()
+				p.mu.Unlock()
 			}
 			tmu.Lock()
 			tail = append(tail, l)
