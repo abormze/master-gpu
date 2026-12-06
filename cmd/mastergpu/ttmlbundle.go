@@ -19,7 +19,7 @@ import (
 // burn source subtitles when the panel FFmpeg cannot; it is kept outside /opt/mastergpu/ffmpeg
 // so pickFFmpeg never makes it the panel-wide FFmpeg.
 const (
-	ttmlBundleVer = "7.1.6-mgpu"
+	ttmlBundleVer = "7.1.6-mgpu2"
 	ttmlBundleURL = "https://github.com/abormze/master-gpu/releases/download/ffmpeg-" + ttmlBundleVer + "/ffmpeg-" + ttmlBundleVer + "-linux-amd64.tar.gz"
 	ttmlBundleDir = "/opt/mastergpu/ttml-ffmpeg"
 )
