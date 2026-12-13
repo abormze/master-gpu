@@ -51,3 +51,47 @@ func TestShouldSwitchSource(t *testing.T) {
 		}
 	}
 }
+
+func TestSourceReady(t *testing.T) {
+	tsPkt := make([]byte, 188)
+	tsPkt[0] = 0x47
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/live/master.m3u8":
+			w.Write([]byte("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\nmedia.m3u8\n"))
+		case "/live/media.m3u8":
+			w.Write([]byte("#EXTM3U\n#EXTINF:4,\na.ts\n"))
+		case "/ended/media.m3u8":
+			w.Write([]byte("#EXTM3U\n#EXTINF:4,\na.ts\n#EXT-X-ENDLIST\n"))
+		case "/empty/media.m3u8":
+			w.Write([]byte("#EXTM3U\n"))
+		case "/live.ts":
+			w.Write(tsPkt)
+		case "/empty.ts":
+			w.WriteHeader(200)
+		case "/live.mpd":
+			w.Write([]byte(`<MPD type="dynamic"></MPD>`))
+		case "/vod.mpd":
+			w.Write([]byte(`<MPD type="static"></MPD>`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	for u, want := range map[string]bool{
+		srv.URL + "/live/master.m3u8": true,
+		srv.URL + "/live/media.m3u8":  true,
+		srv.URL + "/ended/media.m3u8": false,
+		srv.URL + "/empty/media.m3u8": false,
+		srv.URL + "/gone.m3u8":        false,
+		srv.URL + "/live.ts":          true,
+		srv.URL + "/empty.ts":         false,
+		srv.URL + "/gone.ts":          false,
+		srv.URL + "/live.mpd":         true,
+		srv.URL + "/vod.mpd":          false,
+	} {
+		if got := sourceReady(context.Background(), u, "", "", ""); got != want {
+			t.Errorf("sourceReady(%s) = %v, want %v", u, got, want)
+		}
+	}
+}

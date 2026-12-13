@@ -442,6 +442,8 @@ func (m *Manager) loop(ctx context.Context, id int64, p *proc) {
 		}
 	}()
 	fails, first := 0, true
+	pinned := false
+	mainWait := 15 * time.Second
 	for {
 		var s models.Stream
 		if err := m.st.Get(models.KStream, id, &s); err != nil {
@@ -485,10 +487,14 @@ func (m *Manager) loop(ctx context.Context, id int64, p *proc) {
 		idx := p.st.Input
 		if p.manual >= 0 {
 			idx, p.manual = p.manual, -1
+			pinned = idx > 0
 		}
 		p.mu.Unlock()
 		if len(s.Inputs) > 0 {
 			idx = ((idx % len(s.Inputs)) + len(s.Inputs)) % len(s.Inputs)
+			if idx == 0 {
+				pinned = false
+			}
 		}
 		// pick gpu
 		g := m.pickGPU(&s, st)
@@ -649,6 +655,25 @@ func (m *Manager) loop(ctx context.Context, id int64, p *proc) {
 		p.mu.Unlock()
 		m.setState(id, s.Name, p, Starting, "")
 		m.st.Log("stream", id, "info", fmt.Sprintf("start input #%d gpu=%d", idx+1, g))
+		var returnMain atomic.Bool
+		if len(s.Inputs) > 1 && idx > 0 && !pinned {
+			mainURL := s.Inputs[0]
+			ua := s.UserAgent
+			if ua == "" {
+				ua = st.UserAgent
+			}
+			ref, hdr, wait := s.Referer, s.Headers, mainWait
+			go func() {
+				for sleepCtx(runCtx, wait) {
+					if sourceReady(runCtx, mainURL, ua, ref, hdr) {
+						returnMain.Store(true)
+						runCancel()
+						return
+					}
+					wait = 15 * time.Second
+				}
+			}()
+		}
 		started := time.Now()
 		reason := m.run(runCtx, id, &s, &st, p, args, spl)
 		runCancel()
@@ -659,14 +684,29 @@ func (m *Manager) loop(ctx context.Context, id int64, p *proc) {
 			}
 			return
 		}
+		if returnMain.Load() {
+			p.mu.Lock()
+			p.st.Input = 0
+			p.mu.Unlock()
+			m.st.Log("stream", id, "info", "main source #1 is back, switching to source #1")
+			fails = 0
+			continue
+		}
+		pinned = false
 		p.mu.Lock()
 		p.st.Restarts++
 		p.mu.Unlock()
 		m.st.Log("stream", id, "warn", "exit: "+reason)
 		if time.Since(started) < 30*time.Second {
 			fails++
+			if idx == 0 {
+				mainWait = min(mainWait*2, 2*time.Minute)
+			}
 		} else {
 			fails = 0
+			if idx == 0 {
+				mainWait = 15 * time.Second
+			}
 		}
 		// fallback: move to next source after any source failure (even after running >30s)
 		if len(s.Inputs) > 1 && shouldSwitchSource(reason) {
