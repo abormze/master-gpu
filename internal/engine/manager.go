@@ -501,7 +501,21 @@ func (m *Manager) loop(ctx context.Context, id int64, p *proc) {
 			continue
 		}
 		if s.LiveOnly && len(s.Inputs) > 0 {
-			if live, why := hlsLive(ctx, s.Inputs[idx], s.UserAgent, s.Referer); !live {
+			live, why := hlsLive(ctx, s.Inputs[idx], s.UserAgent, s.Referer)
+			if !live && len(s.Inputs) > 1 {
+				for step := 1; step < len(s.Inputs); step++ {
+					cand := (idx + step) % len(s.Inputs)
+					if ok, _ := hlsLive(ctx, s.Inputs[cand], s.UserAgent, s.Referer); ok {
+						idx, live = cand, true
+						p.mu.Lock()
+						p.st.Input = idx
+						p.mu.Unlock()
+						m.st.Log("stream", id, "warn", fmt.Sprintf("switch to source #%d", idx+1))
+						break
+					}
+				}
+			}
+			if !live {
 				p.mu.Lock()
 				was := p.st.State == Waiting
 				p.mu.Unlock()
@@ -542,6 +556,13 @@ func (m *Manager) loop(ctx context.Context, id int64, p *proc) {
 				m.st.Log("stream", id, "error", "DRM: "+err.Error())
 				m.setState(id, s.Name, p, Restarting, "DRM: "+err.Error())
 				fails++
+				if len(s.Inputs) > 1 {
+					next := (idx + 1) % len(s.Inputs)
+					p.mu.Lock()
+					p.st.Input = next
+					p.mu.Unlock()
+					m.st.Log("stream", id, "warn", fmt.Sprintf("switch to source #%d", next+1))
+				}
 				if !sleepCtx(ctx, backoff(st.RestartDelay, fails)) {
 					stopped(s.Name)
 					return
@@ -647,12 +668,13 @@ func (m *Manager) loop(ctx context.Context, id int64, p *proc) {
 		} else {
 			fails = 0
 		}
-		// fallback: move to next source after a failure
-		if len(s.Inputs) > 1 && (fails > 0 || strings.Contains(reason, "stall")) {
+		// fallback: move to next source after any source failure (even after running >30s)
+		if len(s.Inputs) > 1 && shouldSwitchSource(reason) {
+			next := (idx + 1) % len(s.Inputs)
 			p.mu.Lock()
-			p.st.Input = (idx + 1) % len(s.Inputs)
+			p.st.Input = next
 			p.mu.Unlock()
-			m.st.Log("stream", id, "warn", fmt.Sprintf("switch to source #%d", (idx+1)%len(s.Inputs)+1))
+			m.st.Log("stream", id, "warn", fmt.Sprintf("switch to source #%d", next+1))
 		}
 		m.setState(id, s.Name, p, Restarting, reason)
 		if !sleepCtx(ctx, backoff(st.RestartDelay, fails)) {
@@ -660,6 +682,10 @@ func (m *Manager) loop(ctx context.Context, id int64, p *proc) {
 			return
 		}
 	}
+}
+
+func shouldSwitchSource(reason string) bool {
+	return reason != "scheduled restart" && reason != "memory limit exceeded"
 }
 
 var disabledInput = regexp.MustCompile(`^\d+[a-zA-Z][a-zA-Z0-9+.-]*://`)
@@ -871,6 +897,7 @@ func (m *Manager) run(ctx context.Context, id int64, s *models.Stream, st *model
 		}
 		var win []sample
 		var ot int64 = -1
+		prog := map[string]int64{}
 		for sc.Scan() {
 			mm := progRe.FindStringSubmatch(sc.Text())
 			if mm == nil {
@@ -890,12 +917,13 @@ func (m *Manager) run(ctx context.Context, id int64, s *models.Stream, st *model
 					p.st.FPS, _ = strconv.ParseFloat(v, 64)
 				}
 			case "total_size", "out_time_us":
-				if k == "out_time_us" {
-					if n, err := strconv.ParseInt(v, 10, 64); err == nil {
-						ot = n
-					}
+				n, err := strconv.ParseInt(v, 10, 64)
+				if k == "out_time_us" && err == nil {
+					ot = n
 				}
-				if isCopy(&s.Transcode) {
+				// ffmpeg repeats the last value while output is stuck: only progress counts
+				if isCopy(&s.Transcode) && err == nil && n > prog[k] {
+					prog[k] = n
 					p.last = time.Now()
 				}
 			case "drop_frames":

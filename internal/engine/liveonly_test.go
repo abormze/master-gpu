@@ -37,3 +37,17 @@ func TestHLSLive(t *testing.T) {
 		}
 	}
 }
+
+func TestShouldSwitchSource(t *testing.T) {
+	for reason, want := range map[string]bool{
+		"ffmpeg exited: HTTP error 404 Not Found": true,
+		"stall: no frames for 45s":                true,
+		"speed below limit":                       true,
+		"scheduled restart":                       false,
+		"memory limit exceeded":                   false,
+	} {
+		if got := shouldSwitchSource(reason); got != want {
+			t.Errorf("shouldSwitchSource(%q) = %v, want %v", reason, got, want)
+		}
+	}
+}
