@@ -86,7 +86,7 @@ for c in ffmpeg curl; do command -v "$c" >/dev/null 2>&1 || need="$need $c"; don
 [ -n "$need" ] && { apt-get update -qq; apt-get install -y -qq $need; }
 
 curl -fL --retry 3 -o "$TMP/mastergpu" "$REL/mastergpu-linux-amd64"
-curl -fL --retry 3 -o "$TMP/xaccel-import" "$REL/xaccel-import-linux-amd64"
+curl -fL --retry 3 -o "$TMP/xaccel-import" "$REL/xaccel-import-v2-linux-amd64"
 chmod 755 "$TMP/mastergpu" "$TMP/xaccel-import"
 "$TMP/mastergpu" -version
 
