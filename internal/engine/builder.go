@@ -251,7 +251,11 @@ func inputArgs(s *models.Stream, o BuildOpts, st *models.Settings) []string {
 	fullIn := !isCopy(t) && o.GPU >= 0 && t.HWAccel == "full" && !needsSoftFilter(t, o, true)
 	if fullIn {
 		a = append(a, "-hwaccel", "cuda", "-hwaccel_output_format", "cuda", "-hwaccel_device", strconv.Itoa(o.GPU), "-extra_hw_frames", "4", "-threads:v", "1")
-	} else if !isCopy(t) && o.GPU >= 0 && (t.HWAccel == "partial" || t.HWAccel == "full") {
+	} else if !isCopy(t) && o.GPU >= 0 && t.HWAccel == "full" {
+		// Soft filter (overlay/drawtext/delogo): decode on GPU to system RAM (avoids hwdownload
+		// context-change crashes on live TS), then upload once to CUDA for scale_cuda + NVENC.
+		a = append(a, "-init_hw_device", "cuda=cu:"+strconv.Itoa(o.GPU), "-filter_hw_device", "cu", "-hwaccel", "cuda", "-hwaccel_device", strconv.Itoa(o.GPU))
+	} else if !isCopy(t) && o.GPU >= 0 && t.HWAccel == "partial" {
 		a = append(a, "-hwaccel", "cuda", "-hwaccel_device", strconv.Itoa(o.GPU))
 	} else if useVAAPI(t, o) {
 		a = append(a, "-init_hw_device", "vaapi=va:"+o.VAAPI, "-filter_hw_device", "va", "-hwaccel", "vaapi", "-hwaccel_device", "va", "-hwaccel_output_format", "vaapi")
@@ -365,7 +369,8 @@ func Build(s *models.Stream, st *models.Settings, o BuildOpts) ([]string, []Vari
 	a := inputArgs(s, o, st)
 	copyMode := isCopy(t)
 	nv := o.GPU >= 0 && (t.HWAccel == "full" || t.HWAccel == "partial" || t.HWAccel == "encode" || t.HWAccel == "nvenc")
-	fullHW := nv && t.HWAccel == "full" && !needsSoftFilter(t, o, nv && t.HWAccel == "full")
+	fullHW := nv && t.HWAccel == "full"
+	hwIn := fullHW && !needsSoftFilter(t, o, fullHW)
 	va := !copyMode && useVAAPI(t, o)
 	venc := t.VideoEncoders
 	if len(venc) == 0 {
@@ -393,7 +398,7 @@ func Build(s *models.Stream, st *models.Settings, o BuildOpts) ([]string, []Vari
 	if !copyMode {
 		var chain []string
 		src := "[" + strings.TrimSuffix(vmap, "?") + "]"
-		if fullHW {
+		if hwIn {
 			if t.Deinterlace {
 				chain = append(chain, "yadif_cuda=0:-1:1")
 			}
@@ -409,7 +414,7 @@ func Build(s *models.Stream, st *models.Settings, o BuildOpts) ([]string, []Vari
 		if gb {
 			soft = false
 		}
-		if soft && fullHW {
+		if soft && hwIn {
 			chain = append(chain, "hwdownload", "format=nv12")
 		}
 		if t.DelogoW > 0 {
@@ -518,6 +523,18 @@ func Build(s *models.Stream, st *models.Settings, o BuildOpts) ([]string, []Vari
 			pre = "[vsub]"
 		}
 		uploadBack := soft && fullHW
+		allGPU := true
+		for _, v := range venc {
+			if nv && v.Device == "cpu" {
+				allGPU = false
+				break
+			}
+		}
+		if uploadBack && allGPU {
+			g = append(g, pre+"format=nv12,hwupload_cuda[vgpu]")
+			pre = "[vgpu]"
+			uploadBack = false
+		}
 		n := len(venc)
 		if n > 1 {
 			outs := ""
