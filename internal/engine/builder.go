@@ -248,9 +248,10 @@ func inputArgs(s *models.Stream, o BuildOpts, st *models.Settings) []string {
 		}
 	}
 	t := &s.Transcode
-	if !isCopy(t) && o.GPU >= 0 && t.HWAccel == "full" {
+	fullIn := !isCopy(t) && o.GPU >= 0 && t.HWAccel == "full" && !needsSoftFilter(t, o, true)
+	if fullIn {
 		a = append(a, "-hwaccel", "cuda", "-hwaccel_output_format", "cuda", "-hwaccel_device", strconv.Itoa(o.GPU), "-extra_hw_frames", "4", "-threads:v", "1")
-	} else if !isCopy(t) && o.GPU >= 0 && t.HWAccel == "partial" {
+	} else if !isCopy(t) && o.GPU >= 0 && (t.HWAccel == "partial" || t.HWAccel == "full") {
 		a = append(a, "-hwaccel", "cuda", "-hwaccel_device", strconv.Itoa(o.GPU))
 	} else if useVAAPI(t, o) {
 		a = append(a, "-init_hw_device", "vaapi=va:"+o.VAAPI, "-filter_hw_device", "va", "-hwaccel", "vaapi", "-hwaccel_device", "va", "-hwaccel_output_format", "vaapi")
@@ -351,13 +352,20 @@ func mapSpec(m, kind string) string {
 	return m
 }
 
+func needsSoftFilter(t *models.Transcode, o BuildOpts, fullHW bool) bool {
+	if gpuBurn(t, o, fullHW) {
+		return false
+	}
+	return t.OverlayFile != "" || t.Text != "" || t.DelogoW > 0 || t.SubMode == "burn" || t.SubMode == "burn_file"
+}
+
 // Build returns ffmpeg arguments and the list of HLS variant directories (for master playlists).
 func Build(s *models.Stream, st *models.Settings, o BuildOpts) ([]string, []Variant, error) {
 	t := &s.Transcode
 	a := inputArgs(s, o, st)
 	copyMode := isCopy(t)
 	nv := o.GPU >= 0 && (t.HWAccel == "full" || t.HWAccel == "partial" || t.HWAccel == "encode" || t.HWAccel == "nvenc")
-	fullHW := nv && t.HWAccel == "full"
+	fullHW := nv && t.HWAccel == "full" && !needsSoftFilter(t, o, nv && t.HWAccel == "full")
 	va := !copyMode && useVAAPI(t, o)
 	venc := t.VideoEncoders
 	if len(venc) == 0 {
@@ -682,10 +690,23 @@ func Build(s *models.Stream, st *models.Settings, o BuildOpts) ([]string, []Vari
 		}
 	}
 	if t.VideoSync != "" && t.VideoSync != "auto" {
+		vs := t.VideoSync
+		hasOutFPS := fullHW && t.FrameRate != ""
+		if !hasOutFPS {
+			for _, v := range venc {
+				if v.FPS != "" && v.Codec != "copy" {
+					hasOutFPS = true
+					break
+				}
+			}
+		}
+		if hasOutFPS && (vs == "passthrough" || vs == "vfr" || vs == "0" || vs == "2") {
+			vs = "cfr"
+		}
 		if o.FFmpegVer >= 5 {
-			a = append(a, "-fps_mode", t.VideoSync)
+			a = append(a, "-fps_mode", vs)
 		} else {
-			a = append(a, "-vsync", t.VideoSync)
+			a = append(a, "-vsync", vs)
 		}
 	}
 	var af []string
