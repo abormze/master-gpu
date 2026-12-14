@@ -220,7 +220,8 @@ func main() {
 	for f := range logos {
 		b, err := os.ReadFile(filepath.Join(*xfiles, f))
 		if err != nil {
-			log.Fatalf("logo %q: %v", f, err)
+			log.Printf("warning: logo %q missing (%v), skipping", f, err)
+			continue
 		}
 		if err := os.WriteFile(filepath.Join(filesDir, f), b, 0o644); err != nil {
 			log.Fatal(err)
@@ -272,8 +273,19 @@ func mapTC(r row, sid string, s *models.Stream, filesDir string, logos map[strin
 		tc.OverlayX, tc.OverlayY = r["overlay_x"], r["overlay_y"]
 		tc.OverlayOpacity = flt(r["overlay_opacity"])
 	}
-	if r["drawtext_text"] != "" || r["delogo_w"] != "" || (r["cvdelogo_filenames"] != "" && r["cvdelogo_filenames"] != "[]") {
-		log.Fatalf("stream %s: drawtext/delogo not mapped", sid)
+	if r["drawtext_text"] != "" {
+		tc.Text = r["drawtext_text"]
+		tc.TextX, tc.TextY = r["drawtext_x"], r["drawtext_y"]
+		tc.TextSize = num(r["drawtext_fontsize"])
+		tc.TextColor = r["drawtext_fontcolor"]
+		tc.TextAlpha = flt(r["drawtext_opacity"])
+	}
+	if r["delogo_w"] != "" {
+		tc.DelogoX, tc.DelogoY = num(r["delogo_x"]), num(r["delogo_y"])
+		tc.DelogoW, tc.DelogoH = num(r["delogo_w"]), num(r["delogo_h"])
+	}
+	if r["cvdelogo_filenames"] != "" && r["cvdelogo_filenames"] != "[]" {
+		log.Printf("warning: stream %s: cvdelogo_filenames skipped", sid)
 	}
 	tc.AudioMap = r["audio_map"]
 	var ae []xenc
