@@ -84,9 +84,13 @@ fi
 echo "[4/5] Importing Xaccel profiles, streams, outputs & logos into Master GPU (preserving exact IDs)..."
 "$DIR/xaccel-import" -data "$DIR/data" "$DUMP"
 
-echo "[5/5] Stopping Xaccel (kept for rollback) and starting Master GPU on port $PORT..."
-systemctl stop xaccel-codec 2>/dev/null || true
-systemctl disable xaccel-codec 2>/dev/null || true
+if [ "$PORT" = "80" ] || [ "${STOP_XACCEL:-0}" = "1" ]; then
+  echo "[5/5] Stopping Xaccel (kept for rollback) and starting Master GPU on port $PORT..."
+  systemctl stop xaccel-codec 2>/dev/null || true
+  systemctl disable xaccel-codec 2>/dev/null || true
+else
+  echo "[5/5] Keeping Xaccel running and starting Master GPU on test port $PORT..."
+fi
 
 cat > /etc/systemd/system/mastergpu.service <<UNIT
 [Unit]
