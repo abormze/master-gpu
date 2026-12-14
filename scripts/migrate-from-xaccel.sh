@@ -23,47 +23,66 @@ TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 
 echo "[1/5] Detecting Xaccel MySQL database..."
+MYSQL_BIN="/opt/xaccel-codec/bin/mysql"
+[ -x "$MYSQL_BIN" ] || MYSQL_BIN="mysql"
+DB_SOCK="/opt/xaccel-codec/cache/mysql/mysql.sock"
 DB_HOST="127.0.0.1"
 DB_PORT="3306"
-DB_USER=""
+DB_USER="root"
 DB_PASS=""
 DB_NAME="${XACCEL_DB:-}"
 
-for cfg in /opt/xaccel-codec/etc/xaccel-codec.conf /opt/xaccel-codec/.env /opt/xaccel-codec/etc/config.ini; do
-  if [ -f "$cfg" ]; then
-    [ -z "$DB_USER" ] && DB_USER="$(grep -iE '^(db_user|mysql_user|username)\s*=' "$cfg" | head -n1 | cut -d= -f2- | tr -d ' "\r' || true)"
-    [ -z "$DB_PASS" ] && DB_PASS="$(grep -iE '^(db_pass|db_password|mysql_password|password)\s*=' "$cfg" | head -n1 | cut -d= -f2- | tr -d ' "\r' || true)"
-    [ -z "$DB_NAME" ] && DB_NAME="$(grep -iE '^(db_name|mysql_db|database)\s*=' "$cfg" | head -n1 | cut -d= -f2- | tr -d ' "\r' || true)"
-  fi
-done
+if [ -f /opt/xaccel-codec/conf/gunicorn.conf ] && command -v python3 >/dev/null 2>&1; then
+  eval "$(python3 - <<'PY'
+import json, shlex
+try:
+    cfg = json.load(open('/opt/xaccel-codec/conf/gunicorn.conf'))
+    m = cfg.get('mysql', {})
+    if m.get('password'): print('DB_PASS=' + shlex.quote(str(m['password'])))
+    if m.get('username') or m.get('user'): print('DB_USER=' + shlex.quote(str(m.get('username') or m.get('user'))))
+    if m.get('database') or m.get('db'): print('DB_NAME=' + shlex.quote(str(m.get('database') or m.get('db'))))
+    if m.get('socket'): print('DB_SOCK=' + shlex.quote(str(m['socket'])))
+    if m.get('host'): print('DB_HOST=' + shlex.quote(str(m['host'])))
+    if m.get('port'): print('DB_PORT=' + shlex.quote(str(m['port'])))
+except Exception:
+    pass
+PY
+)"
+fi
 
-MYSQL_ARGS=(-B --default-character-set=utf8mb4)
-if [ -n "$DB_USER" ]; then
-  MYSQL_ARGS+=(-h "$DB_HOST" -P "$DB_PORT" -u "$DB_USER")
-  [ -n "$DB_PASS" ] && MYSQL_ARGS+=("-p$DB_PASS")
+MYSQL_ARGS=(-B --default-character-set=utf8mb4 -u "$DB_USER")
+if [ -S "$DB_SOCK" ]; then
+  MYSQL_ARGS+=(-S "$DB_SOCK")
+else
+  MYSQL_ARGS+=(-h "$DB_HOST" -P "$DB_PORT")
 fi
 
 if [ -z "$DB_NAME" ]; then
-  DB_NAME="$(mysql "${MYSQL_ARGS[@]}" -N -e "SELECT table_schema FROM information_schema.tables WHERE table_name='stream_config' LIMIT 1;" 2>/dev/null || true)"
+  DB_NAME="$(MYSQL_PWD="$DB_PASS" "$MYSQL_BIN" "${MYSQL_ARGS[@]}" -N -e "SELECT table_schema FROM information_schema.tables WHERE table_name='stream_config' LIMIT 1;" 2>/dev/null || true)"
+fi
+if [ -z "$DB_NAME" ]; then
+  if MYSQL_PWD="$DB_PASS" "$MYSQL_BIN" "${MYSQL_ARGS[@]}" xaccelcodec -e "SELECT 1 FROM stream_config LIMIT 1;" >/dev/null 2>&1; then
+    DB_NAME="xaccelcodec"
+  fi
 fi
 if [ -z "$DB_NAME" ]; then
   echo "ERROR: Could not detect Xaccel MySQL database (table stream_config not found)."
-  echo "Re-run with: XACCEL_DB=<dbname> curl -fsSL ... | sudo -E bash"
+  echo "Check that xaccel-codec MySQL is running ($DB_SOCK)."
   exit 1
 fi
-echo "      Found Xaccel DB: $DB_NAME"
+echo "      Found Xaccel DB: $DB_NAME (via $MYSQL_BIN)"
 
 echo "[2/5] Exporting Xaccel tables (stream_config, stream_output_config, stream, stream_profile, proxy)..."
 DUMP="$TMP/xaccel-export.tsv"
 : > "$DUMP"
 for tbl in proxy stream stream_config stream_output_config stream_profile; do
   echo "@@@ $tbl" >> "$DUMP"
-  mysql "${MYSQL_ARGS[@]}" "$DB_NAME" -e "SELECT * FROM \`$tbl\`;" >> "$DUMP" 2>/dev/null || true
+  MYSQL_PWD="$DB_PASS" "$MYSQL_BIN" "${MYSQL_ARGS[@]}" "$DB_NAME" -e "SELECT * FROM \`$tbl\`;" >> "$DUMP" 2>/dev/null || true
 done
 
 echo "[3/5] Installing Master GPU + xaccel-import + mediamtx..."
 need=""
-for c in ffmpeg curl mysql; do command -v "$c" >/dev/null 2>&1 || need="$need $c"; done
+for c in ffmpeg curl; do command -v "$c" >/dev/null 2>&1 || need="$need $c"; done
 [ -n "$need" ] && { apt-get update -qq; apt-get install -y -qq $need; }
 
 curl -fL --retry 3 -o "$TMP/mastergpu" "$REL/mastergpu-linux-amd64"
